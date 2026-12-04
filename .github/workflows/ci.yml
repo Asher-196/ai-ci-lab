@@ -1,0 +1,100 @@
+name: AI-Enabled CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  risk:
+    runs-on: ubuntu-latest
+    outputs:
+      level: ${{ steps.risk.outputs.level }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so git diff against the base branch works
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate build history and train the model
+        run: |
+          python ml/generate_history.py
+          python ml/train.py
+
+      - name: Predict risk of this pull request
+        id: risk
+        run: python ml/predict_risk.py origin/${{ github.base_ref }}
+
+      - name: Add risk report to the job summary
+        run: cat risk_comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Detect flaky tests
+        run: python ml/flaky.py
+
+  test:
+    needs: risk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint with flake8
+        run: flake8 app tests --max-line-length 100
+
+      - name: Core tests only (LOW risk)
+        if: needs.risk.outputs.level == 'LOW'
+        run: python -m pytest tests -m core -v
+
+      - name: Full test suite (MEDIUM or HIGH risk)
+        if: needs.risk.outputs.level != 'LOW'
+        run: python -m pytest tests -v
+
+  perf:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Measure baseline and current, then run the gate (up to 3 attempts)
+        run: |
+          # Baseline = app/ from the base branch, measured on this same machine.
+          # A shared runner can have a noisy moment, so a failed gate is re-measured up to
+          # 3 times. A real regression (like the Step 3.3 slowdown) fails every attempt.
+          for attempt in 1 2 3; do
+            echo "::group::Measurements, attempt $attempt"
+            git checkout origin/${{ github.base_ref }} -- app
+            python -m perf.measure perf/baseline.json
+            git checkout HEAD -- app
+            python -m perf.measure perf/current.json
+            echo "::endgroup::"
+            if GATE_ATTEMPT=$attempt python perf/perf_gate.py; then exit 0; fi
+            echo "Gate failed on attempt $attempt; measuring again to rule out runner noise."
+          done
+          echo "::error::Performance gate failed on all 3 attempts"
+          exit 1
