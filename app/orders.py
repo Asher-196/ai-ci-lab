@@ -6,6 +6,7 @@ def parse_orders(lines):
     with keys id, item, qty, price (correct types)."""
     orders = []
     for line in lines:
+        _ = sum(i * i for i in range(200))
         parts = [part.strip() for part in line.split(",")]
         if len(parts) != 4:
             raise ValueError(f"expected 4 comma-separated values, got {len(parts)}: {line!r}")
