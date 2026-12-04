@@ -4,12 +4,17 @@ on:
   pull_request:
     branches: [main]
 
+# Default for every job: read-only. Only the risk job gets more (see below).
 permissions:
   contents: read
 
 jobs:
   risk:
     runs-on: ubuntu-latest
+    # Least privilege: read the code, and write PR comments. Nothing else.
+    permissions:
+      contents: read
+      pull-requests: write
     outputs:
       level: ${{ steps.risk.outputs.level }}
     steps:
@@ -36,6 +41,36 @@ jobs:
 
       - name: Add risk report to the job summary
         run: cat risk_comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Post the report as a PR comment. The hidden marker in risk_comment.md lets a
+      # re-run find the old comment and update it instead of adding a new one.
+      - name: Post or update the risk comment on the pull request
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- ai-ci-risk-report -->';
+            const body = fs.readFileSync('risk_comment.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner, repo, comment_id: existing.id, body,
+              });
+              core.info(`Updated comment ${existing.id}`);
+            } else {
+              const created = await github.rest.issues.createComment({
+                owner, repo, issue_number, body,
+              });
+              core.info(`Created comment ${created.data.id}`);
+            }
 
       - name: Detect flaky tests
         run: python ml/flaky.py
@@ -82,6 +117,10 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Measure baseline and current, then run the gate (up to 3 attempts)
+        env:
+          P95_MAX_PCT: ${{ vars.P95_MAX_PCT || '10' }}
+          P99_MAX_PCT: ${{ vars.P99_MAX_PCT || '20' }}
+          MEM_MAX_PCT: ${{ vars.MEM_MAX_PCT || '15' }}
         run: |
           # Baseline = app/ from the base branch, measured on this same machine.
           # A shared runner can have a noisy moment, so a failed gate is re-measured up to
