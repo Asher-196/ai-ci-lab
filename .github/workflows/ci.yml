@@ -1,21 +1,28 @@
 name: AI-Enabled CI
 
+# Jenkins parity: Jenkins built every branch (multibranch), so this also runs on main.
 on:
   pull_request:
+    branches: [main]
+  push:
     branches: [main]
 
 permissions:
   contents: read
 
 jobs:
+  # Jenkins stages "Install" + "Risk Score"
   risk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # only needed to post the PR comment
     outputs:
       level: ${{ steps.risk.outputs.level }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # full history so git diff against the base branch works
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -30,58 +37,102 @@ jobs:
           python ml/generate_history.py
           python ml/train.py
 
-      - name: Predict risk of this pull request
+      - name: Predict risk
         id: risk
-        run: python ml/predict_risk.py origin/${{ github.base_ref }}
+        run: python ml/predict_risk.py origin/${{ github.base_ref || 'main' }}
 
       - name: Add risk report to the job summary
         run: cat risk_comment.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Post or update the risk comment on the pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- ai-ci-risk-report -->';
+            const body = fs.readFileSync('risk_comment.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
       - name: Detect flaky tests
         run: python ml/flaky.py
 
+      # Jenkins post { always { archiveArtifacts ... } }
+      - name: Archive risk report and quarantine list (every build)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports
+          path: |
+            risk_comment.md
+            quarantine.txt
+          if-no-files-found: ignore
+
+  # Jenkins parallel stage 1: lint
+  lint:
+    needs: risk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Lint with flake8
+        run: flake8 app tests --max-line-length 100
+
+  # Jenkins parallel stage 2: tests (runs at the same time as lint)
   test:
     needs: risk
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-
       - name: Install dependencies
         run: pip install -r requirements.txt
-
-      - name: Lint with flake8
-        run: flake8 app tests --max-line-length 100
-
-      - name: Core tests only (LOW risk)
-        if: needs.risk.outputs.level == 'LOW'
+      - name: Core tests only (LOW risk pull request)
+        if: github.event_name == 'pull_request' && needs.risk.outputs.level == 'LOW'
         run: python -m pytest tests -m core -v
-
-      - name: Full test suite (MEDIUM or HIGH risk)
-        if: needs.risk.outputs.level != 'LOW'
+      # Pushes to main are release candidates: the full suite always runs there.
+      - name: Full test suite (MEDIUM/HIGH risk, or any push to main)
+        if: github.event_name != 'pull_request' || needs.risk.outputs.level != 'LOW'
         run: python -m pytest tests -v
 
+  # Jenkins: Performance Gate runs only when CHANGE_ID is set (pull request builds)
   perf:
-    needs: test
+    needs: [lint, test]
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-
       - name: Install dependencies
         run: pip install -r requirements.txt
-
       - name: Measure baseline and current, then run the gate (up to 3 attempts)
+        env:
+          P95_MAX_PCT: ${{ vars.P95_MAX_PCT || '10' }}
+          P99_MAX_PCT: ${{ vars.P99_MAX_PCT || '20' }}
+          MEM_MAX_PCT: ${{ vars.MEM_MAX_PCT || '15' }}
         run: |
           # Baseline = app/ from the base branch, measured on this same machine.
           # A shared runner can have a noisy moment, so a failed gate is re-measured up to
@@ -98,3 +149,22 @@ jobs:
           done
           echo "::error::Performance gate failed on all 3 attempts"
           exit 1
+
+  # Jenkins post { failure { ... } }: print the risk report and quarantine list
+  report-on-failure:
+    needs: [risk, lint, test, perf]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-reports
+          path: reports
+        continue-on-error: true
+      - name: Print risk report and quarantine list
+        run: |
+          echo "===== RISK REPORT ====="
+          cat reports/risk_comment.md 2>/dev/null || echo "(no risk report was produced)"
+          echo
+          echo "===== QUARANTINED (FLAKY) TESTS ====="
+          cat reports/quarantine.txt 2>/dev/null || echo "(no quarantine list was produced)"
