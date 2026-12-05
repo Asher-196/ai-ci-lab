@@ -168,3 +168,88 @@ jobs:
           echo
           echo "===== QUARANTINED (FLAKY) TESTS ====="
           cat reports/quarantine.txt 2>/dev/null || echo "(no quarantine list was produced)"
+
+  # Build, verify, and publish container image on pushes to main
+  container:
+    needs: [lint, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+
+      - name: Build and push container image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build local Docker image for export and verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ai-ci-lab:latest
+          cache-from: type=gha
+
+      - name: Smoke test container
+        run: |
+          docker run --rm ai-ci-lab:latest
+          docker run --rm ai-ci-lab:latest --line "1,pen,2,3.50"
+
+      - name: Save container image archive
+        run: |
+          docker save ai-ci-lab:latest | gzip > ai-ci-lab-image.tar.gz
+          ls -lh ai-ci-lab-image.tar.gz
+
+      - name: Upload downloadable container archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-image
+          path: ai-ci-lab-image.tar.gz
+          retention-days: 30
+
+      - name: Summarize container download options
+        run: |
+          IMAGE_LOWER="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "## Container Build Published"
+            echo ""
+            echo "### Option 1: Direct download (no Docker required yet)"
+            echo "Download the \`container-image\` artifact (\`ai-ci-lab-image.tar.gz\`) from this workflow run, then load and run it later with:"
+            echo "\`\`\`bash"
+            echo "docker load -i ai-ci-lab-image.tar.gz"
+            echo "docker run --rm ai-ci-lab:latest"
+            echo "\`\`\`"
+            echo ""
+            echo "### Option 2: Pull from GitHub Container Registry"
+            echo "\`\`\`bash"
+            echo "docker pull ${IMAGE_LOWER}:latest"
+            echo "docker run --rm ${IMAGE_LOWER}:latest"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
